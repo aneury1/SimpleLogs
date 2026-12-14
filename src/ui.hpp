@@ -41,27 +41,57 @@ function contrast(hex){let [r,g,b]=hex.slice(1).match(/../g).map(x=>parseInt(x,1
 function draw(){let table=$('table'),physical=Math.max(0,table.scrollHeight-table.clientHeight),logical=Math.max(0,visible.length*height+30-table.clientHeight),virtualTop=physical?table.scrollTop/physical*logical:0,offset=table.scrollTop-virtualTop,start=Math.max(0,Math.floor((virtualTop-30)/height)-3),end=Math.min(visible.length,start+Math.ceil(table.clientHeight/height)+10),f=document.createDocumentFragment();let compiled=rules.map(r=>{try{return [r,match(r.pattern,r.mode,false)]}catch{return null}}).filter(Boolean);for(let i=start;i<end;i++){let e=visible[i],row=document.createElement('div');row.className='grid log'+(selected?.id===e.id?' selected':'');row.style.top=(i*height+offset)+'px';let color=compiled.find(([r,m])=>m(e[r.field]||''))?.[0].color;if(!color&&$('severity').checked)color=e.priority<=3?'#592b34':e.priority===4?'#5c4827':e.priority===7?'#303b51':null;if(color){row.style.backgroundColor=color;row.style.color=contrast(color)}for(let [j,v] of [e.id,timestamp(e),e.app,e.unit,e.pid,levels[e.priority]||'?',e.payload].entries()){let s=document.createElement('span');s.textContent=v;if(j===5)s.className='level';row.append(s)}row.onclick=()=>{selected=e;$('meta').textContent=`#${e.id} · ${timestamp(e)} · ${e.app} · ${e.host} · PID ${e.pid}`;$('details').textContent=e.payload;draw()};f.append(row)}$('space').replaceChildren(f)}
 function renderRules(){let f=document.createDocumentFragment();rules.forEach((r,i)=>{let l=document.createElement('div');l.className='rule';let c=document.createElement('input');c.type='color';c.value=r.color;c.onchange=()=>{r.color=c.value;save('rules',rules);draw()};let s=document.createElement('span');s.textContent=`${r.field}: ${r.pattern}`;let b=document.createElement('button');b.textContent='×';b.onclick=()=>{rules.splice(i,1);save('rules',rules);renderRules();draw()};l.append(c,s,b);f.append(l)});$('rules').replaceChildren(f)}
 function size(e){return e.payload.length+e.app.length+e.unit.length+e.host.length+e.pid.length+100}function resetData(){data=[];visible=[];clientChars=0;clientDropped=0;paintPending=true;selected=null;$('meta').textContent='Select a row';$('details').textContent=''}
-async function poll(){
- let delay=750,rev=revision,controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);
+// A persistent WebSocket receives pushed pages, not periodic HTTP log requests.
+let socket=null,retryTimer=null,watchdog=null,paintTimer=null;
+function schedulePaint(){
+ if(paused){counts();return}
+ if(paintTimer!==null)return;
+ paintTimer=setTimeout(()=>{paintTimer=null;if(paused)return;try{apps();filter();paintPending=false}catch(e){$('notice').textContent='Display error: '+e.message}},30);
+}
+function acceptPage(p){
+ if(!p||!Array.isArray(p.entries)||!Number.isSafeInteger(p.next)||typeof p.epoch!=='string')throw Error('Invalid stream response');
+ latest=p;if(p.reset){resetData();after=0;$('notice').textContent='Server restarted; reloading retained history'}
+ if(p.gap)$('notice').textContent='Gap: some older records were evicted';
+ for(let e of p.entries){if(e.id>after){data.push(e);clientChars+=size(e)}}
+ after=p.next;epoch=p.epoch;
+ $('dot').classList.add('live');$('connection').textContent='Connected · WebSocket';$('capture').textContent='Collector: '+p.state+(p.detail?' — '+p.detail:'');
+ if(p.entries.length||p.reset)schedulePaint();else counts();
+}
+function reconnectNow(){
+ revision++;clearTimeout(retryTimer);clearTimeout(watchdog);let old=socket;socket=null;if(old)old.close();connect();
+}
+async function connect(){
+ const rev=revision;let ws,parts=[];
+ const active=()=>rev===revision&&socket===ws;
+ function retry(reason){
+  if(rev!==revision||(ws&&socket!==ws))return;
+  clearTimeout(watchdog);clearTimeout(retryTimer);socket=null;if(ws)ws.close();
+  $('dot').classList.remove('live');$('connection').textContent='Disconnected · retrying';$('capture').textContent=reason;
+  retryTimer=setTimeout(connect,1000);
+ }
+ function arm(){clearTimeout(watchdog);watchdog=setTimeout(()=>retry('WebSocket timed out'),30000)}
  try{
-  const url=`/api/logs/${after}/1000/${epoch||'initial'}`;
-  let r=await fetch(url,{cache:'no-store',signal:controller.signal});
-  if(!r.ok)throw Error('HTTP '+r.status+' — '+url+' — '+(await r.text()).slice(0,200));
-  let raw=await r.text(),p;
-  try{p=JSON.parse(raw)}catch(e){throw Error('Invalid API JSON: '+raw.slice(0,150))}
-  if(!p||!Array.isArray(p.entries)||!Number.isSafeInteger(p.next)||typeof p.epoch!=='string')throw Error('Invalid API response schema');
-  if(rev!==revision){delay=0;return}
-  latest=p;epoch=p.epoch;if(p.reset){resetData();$('notice').textContent='Server restarted; reloading retained history'}
-  if(p.gap)$('notice').textContent='Gap: some older records were evicted';
-  for(let e of p.entries){data.push(e);clientChars+=size(e)}after=p.next;paintPending=paintPending||p.entries.length>0||p.reset;
-  $('dot').classList.add('live');$('connection').textContent='Connected';$('capture').textContent='Collector: '+p.state+(p.detail?' — '+p.detail:'');
-  if(!paused&&paintPending&&(!p.more||Date.now()-lastPaint>300)){try{apps();filter();lastPaint=Date.now();paintPending=false}catch(e){$('notice').textContent='Display error: '+e.message}}
-  else counts();delay=p.more?0:750;
- }catch(e){$('dot').classList.remove('live');$('connection').textContent='Disconnected · retrying';$('capture').textContent=e.name==='AbortError'?'HTTP request timed out':e.message;delay=1500}
- finally{clearTimeout(timer);setTimeout(poll,delay)}
+  $('connection').textContent='Connecting · WebSocket';
+  // Fetch only the authorization token, once per connection/reconnection.
+  const r=await fetch('/api/stream-token',{cache:'no-store',signal:AbortSignal.timeout(10000)});
+  if(!r.ok)throw Error('HTTP '+r.status+' — stream authorization');
+  const {token}=await r.json();if(rev!==revision)return;
+  if(typeof token!=='string')throw Error('Invalid stream token');
+  ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws/logs');socket=ws;arm();
+  ws.onopen=()=>{if(active()){ws.send(`subscribe ${token} ${after} ${epoch||'initial'}`);arm()}};
+  ws.onmessage=e=>{if(!active())return;try{
+   let p=JSON.parse(e.data);if(p.error)throw Error(p.error);
+   if(typeof p.chunk==='string'){
+    const binary=atob(p.chunk);parts.push(Uint8Array.from(binary,c=>c.charCodeAt(0)));
+    if(p.final){const total=parts.reduce((n,a)=>n+a.length,0),all=new Uint8Array(total);let offset=0;for(let a of parts){all.set(a,offset);offset+=a.length}parts=[];acceptPage(JSON.parse(new TextDecoder().decode(all)))}
+   }else{if(parts.length)throw Error('Incomplete stream page');acceptPage(p)}
+   ws.send('ack');arm();
+  }catch(err){retry(err.message)}};
+  ws.onerror=()=>retry('WebSocket connection error');ws.onclose=()=>retry('WebSocket closed');
+ }catch(e){retry(e.message)}
 }
 for(let id of ['app','payload','mode','case','invert','negativePayload','negativeField','negativeMode','negativeCase','negativeEnabled','from','to','priority'])$(id).addEventListener('input',filter);$('table').addEventListener('scroll',draw);window.addEventListener('resize',draw);$('follow').onchange=filter;$('allApps').onclick=()=>{appSet.clear();apps();filter()};$('clearNegative').onclick=()=>{$('negativePayload').value='';filter()};$('reset').onclick=()=>{for(let id of ['app','payload','negativePayload','from','to'])$(id).value='';$('mode').value='contains';$('priority').value='all';$('case').checked=false;$('invert').checked=false;$('negativeField').value='payload';$('negativeMode').value='contains';$('negativeCase').checked=false;$('negativeEnabled').checked=true;appSet.clear();apps();filter()};$('severity').onchange=draw;
-$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'▶ Resume view':'Ⅱ Pause view';$('pause').classList.toggle('active',paused);if(!paused){apps();filter()}};$('clear').onclick=()=>{revision++;resetData();apps();filter();$('notice').textContent='View cleared locally; capture continues'};$('reload').onclick=()=>{revision++;after=0;epoch='';resetData();apps();filter();$('notice').textContent='Reloading retained history'};$('theme').onclick=()=>{document.body.classList.toggle('light');save('light',document.body.classList.contains('light'));draw()};$('addRule').onclick=()=>{let pattern=$('rulePattern').value;if(!pattern){$('ruleError').textContent='Enter a pattern';return}try{match(pattern,$('ruleMode').value,false);$('ruleError').textContent='';rules.push({field:$('ruleField').value,pattern,mode:$('ruleMode').value,color:$('ruleColor').value});save('rules',rules);renderRules();draw()}catch(e){$('ruleError').textContent=e.message}};
-$('copy').onclick=async()=>{if(!selected)return;try{await navigator.clipboard.writeText(selected.payload);$('notice').textContent='Payload copied'}catch{let t=document.createElement('textarea');t.value=selected.payload;document.body.append(t);t.select();let ok=document.execCommand('copy');t.remove();$('notice').textContent=ok?'Payload copied':'Copy unavailable; select text manually'}};function download(text,type,ext){let u=URL.createObjectURL(new Blob([text],{type})),a=document.createElement('a');a.href=u;a.download='simplelogs-'+new Date().toISOString().replaceAll(':','-')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}function csv(v){let s=String(v);if(/^[\s]*[=+@-]|^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'}$('exportTxt').onclick=()=>download(visible.map(e=>`${timestamp(e)} ${e.app}[${e.pid}] ${levels[e.priority]} ${e.payload}`).join('\n'),'text/plain','txt');$('exportJson').onclick=()=>download(JSON.stringify(visible,null,2),'application/json','json');$('exportCsv').onclick=()=>download('id,timestamp,application,unit,pid,priority,payload\n'+visible.map(e=>[e.id,timestamp(e),e.app,e.unit,e.pid,levels[e.priority],e.payload].map(csv).join(',')).join('\n'),'text/csv','csv');renderRules();poll();
+$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'▶ Resume view':'Ⅱ Pause view';$('pause').classList.toggle('active',paused);if(!paused){apps();filter()}};$('clear').onclick=()=>{resetData();apps();filter();$('notice').textContent='View cleared locally; capture continues'};$('reload').onclick=()=>{after=0;epoch='';resetData();apps();filter();$('notice').textContent='Reloading retained history';reconnectNow()};$('theme').onclick=()=>{document.body.classList.toggle('light');save('light',document.body.classList.contains('light'));draw()};$('addRule').onclick=()=>{let pattern=$('rulePattern').value;if(!pattern){$('ruleError').textContent='Enter a pattern';return}try{match(pattern,$('ruleMode').value,false);$('ruleError').textContent='';rules.push({field:$('ruleField').value,pattern,mode:$('ruleMode').value,color:$('ruleColor').value});save('rules',rules);renderRules();draw()}catch(e){$('ruleError').textContent=e.message}};
+$('copy').onclick=async()=>{if(!selected)return;try{await navigator.clipboard.writeText(selected.payload);$('notice').textContent='Payload copied'}catch{let t=document.createElement('textarea');t.value=selected.payload;document.body.append(t);t.select();let ok=document.execCommand('copy');t.remove();$('notice').textContent=ok?'Payload copied':'Copy unavailable; select text manually'}};function download(text,type,ext){let u=URL.createObjectURL(new Blob([text],{type})),a=document.createElement('a');a.href=u;a.download='simplelogs-'+new Date().toISOString().replaceAll(':','-')+'.'+ext;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}function csv(v){let s=String(v);if(/^[\s]*[=+@-]|^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'}$('exportTxt').onclick=()=>download(visible.map(e=>`${timestamp(e)} ${e.app}[${e.pid}] ${levels[e.priority]} ${e.payload}`).join('\n'),'text/plain','txt');$('exportJson').onclick=()=>download(JSON.stringify(visible,null,2),'application/json','json');$('exportCsv').onclick=()=>download('id,timestamp,application,unit,pid,priority,payload\n'+visible.map(e=>[e.id,timestamp(e),e.app,e.unit,e.pid,levels[e.priority],e.payload].map(csv).join(',')).join('\n'),'text/csv','csv');renderRules();connect();
 </script></body></html>)SLHTML";
 }

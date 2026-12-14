@@ -100,27 +100,39 @@ std::optional<Entry> parse(std::string const &line) {
       std::min<uint64_t>(7, number(value(j.get(), "PRIORITY"), 6)));
   return e;
 }
-Store::Store(size_t capacity, size_t bytes_limit)
-    : capacity_(capacity), bytes_limit_(bytes_limit),
+Store::Store(size_t capacity, size_t bytes_limit, std::function<void()> wake)
+    : capacity_(capacity), bytes_limit_(bytes_limit), wake_(std::move(wake)),
       epoch_(std::to_string(
                  std::chrono::system_clock::now().time_since_epoch().count()) +
              "-" + std::to_string(getpid())) {}
 void Store::push(Entry e) {
-  std::lock_guard lock(mutex_);
-  e.id = ++sequence_;
-  bytes_ += e.bytes();
-  entries_.push_back(std::move(e));
-  while ((capacity_ && entries_.size() > capacity_) ||
-         (bytes_limit_ && bytes_ > bytes_limit_)) {
-    bytes_ -= entries_.front().bytes();
-    entries_.pop_front();
-    ++dropped_;
+  {
+    std::lock_guard lock(mutex_);
+    e.id = ++sequence_;
+    bytes_ += e.bytes();
+    entries_.push_back(std::move(e));
+    while ((capacity_ && entries_.size() > capacity_) ||
+           (bytes_limit_ && bytes_ > bytes_limit_)) {
+      bytes_ -= entries_.front().bytes();
+      entries_.pop_front();
+      ++dropped_;
+    }
+    ++revision_;
   }
+  if (wake_)
+    wake_();
 }
 void Store::status(std::string state, std::string detail) {
-  std::lock_guard lock(mutex_);
-  state_ = std::move(state);
-  detail_ = std::move(detail);
+  {
+    std::lock_guard lock(mutex_);
+    if (state_ == state && detail_ == detail)
+      return;
+    state_ = std::move(state);
+    detail_ = std::move(detail);
+    ++revision_;
+  }
+  if (wake_)
+    wake_();
 }
 std::string Store::page(uint64_t after, size_t limit,
                         std::string const &epoch) const {

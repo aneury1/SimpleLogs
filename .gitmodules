@@ -1,4 +1,4 @@
 [submodule "third_party/simple_server"]
- path = third_party/simple_server
- url = https://github.com/aneury1/simple_server.git
- branch = master
+	path = third_party/simple_server
+	url = https://github.com/aneury1/simple_server.git
+	branch = master

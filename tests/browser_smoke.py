@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UI smoke test against an isolated mock API (requires Python Playwright)."""
+"""UI smoke test with a simulated WebSocket transport (requires Playwright)."""
 from pathlib import Path
 import json, sys, time
 from playwright.sync_api import sync_playwright
@@ -8,9 +8,24 @@ html = Path(__file__).resolve().parents[1].joinpath('src/ui.hpp').read_text().sp
 now = int(time.time() * 1_000_000)
 rows = [dict(id=i, timestamp_us=now+i*100000, app=app, unit=app+'.service', pid='2341', host='demo-host', priority=level, payload=msg) for i,(app,level,msg) in enumerate([
  ('elevator',6,'Controller started; firmware 3.2.1'),('motor',6,'Motor ready: velocity=0.0 m/s'),('elevator',4,'Door sensor timeout: retry 1'),('network',6,'Connection established to gateway'),('motor',3,'ERROR: motor communication timeout'),('elevator',6,'Door closed; state=IDLE'),('network',7,'RX frame 0x7e 0x04 0x00'),('elevator',6,'Floor position updated: 4'),('motor',6,'Target speed set to 1.0 m/s'),('network',4,'Heartbeat delay 150 ms'),('elevator',6,'Safety chain verified'),('motor',3,'ERROR: <script>alert(1)</script>'),('network',6,'Connection healthy'),('elevator',6,'Dispatch request floor=7'),('motor',7,'Current=4.2A; torque=12.5Nm')],1)]
+# In-process transport mock for environments blocking loopback in Chromium.
+mock=r"""
+window.mockRows=ROWS;
+window.mockRequests=[];
+window.fetch=async url=>{window.mockRequests.push(url);return {ok:true,json:async()=>({token:'demo-token'})}};
+window.mockSockets=[];
+window.WebSocket=class {
+ constructor(url){this.url=url;this.after=0;this.closed=false;window.mockSockets.push(this);setTimeout(()=>{if(!this.closed)this.onopen?.()},0)}
+ send(msg){if(msg.startsWith('subscribe ')){this.after=Number(msg.split(' ')[2]);this.pump(true)}else if(msg==='ack'){this.pending=false;this.pump(false)}}
+ pump(first=false){if(this.closed||this.pending)return;let r=window.mockRows.filter(x=>x.id>this.after);if(!r.length&&!first)return;this.after=r.at(-1)?.id??this.after;this.pending=true;let p=JSON.stringify({entries:r,epoch:'demo',first:1,last:window.mockRows.length,retained:window.mockRows.length,dropped:0,state:'following',detail:'',gap:false,reset:false,next:this.after,more:false});if(p.length>100000)p=JSON.stringify({chunk:btoa(p),final:true});setTimeout(()=>{if(!this.closed)this.onmessage?.({data:p})},0)}
+ close(){if(this.closed)return;this.closed=true;setTimeout(()=>this.onclose?.(),0)}
+};
+window.mockPublish=records=>{window.mockRows.push(...records);window.mockSockets.forEach(s=>s.pump())};
+window.mockDrop=()=>window.mockSockets.forEach(s=>s.close());
+""".replace('ROWS',json.dumps(rows).replace('</','<\\/'))
 with sync_playwright() as p:
  browser=p.chromium.launch(executable_path='/usr/bin/chromium',args=['--no-sandbox']);page=browser.new_page(viewport={'width':1500,'height':930},accept_downloads=True)
- errors=[];page.on('pageerror',lambda e: errors.append(str(e)));page.set_content(html.decode().replace('<script>', '<script>window.mockRows='+json.dumps(rows).replace('</','<\\/')+';window.fetch=async (url)=>{let a=Number(url.split("/")[3]);let r=window.mockRows;return {ok:true,text:async()=>JSON.stringify({entries:r.filter(x=>x.id>a),epoch:"demo",first:1,last:r.length,retained:r.length,dropped:0,state:"following",detail:"",gap:false,reset:false,next:r.length,more:false})}};</script><script>',1));page.wait_for_function("document.querySelector('#counts').textContent.includes('Visible 15')")
+ errors=[];requests=[];page.on('pageerror',lambda e: errors.append(str(e)));page.on('request',lambda r:requests.append(r.url));page.set_content(html.decode().replace('<script>','<script>'+mock+'</script><script>',1));page.wait_for_function("document.querySelector('#counts').textContent.includes('Visible 15')")
  page.locator('#app').fill('motor');page.wait_for_function("document.querySelector('#counts').textContent.includes('Visible 5')")
  page.locator('#app').fill('');page.locator('#mode').select_option('regex');page.locator('#payload').fill('ERROR|timeout');page.wait_for_function("document.querySelector('#counts').textContent.includes('Visible 3')")
  # Independent negative filtering combines with the existing positive filter.
@@ -35,10 +50,10 @@ with sync_playwright() as p:
  page.locator('.log').filter(has_text='ERROR: <script>').click();assert '<script>alert(1)</script>' in page.locator('#details').inner_text()
  with page.expect_download() as dl: page.locator('#exportCsv').click()
  assert dl.value.suggested_filename.endswith('.csv')
- page.locator('#pause').click();page.evaluate('(row)=>window.mockRows.push(row)',dict(rows[0],id=16,payload='Live appended message'));page.wait_for_function("document.querySelector('#counts').textContent.includes('browser 16')");assert page.locator('.log').filter(has_text='Live appended message').count()==0
+ page.locator('#pause').click();page.evaluate('rows=>window.mockPublish(rows)',[dict(rows[0],id=16,payload='Live appended message')]);page.wait_for_function("document.querySelector('#counts').textContent.includes('browser 16')");assert page.locator('.log').filter(has_text='Live appended message').count()==0
  page.locator('#pause').click();page.wait_for_function("document.querySelector('#counts').textContent.includes('Visible 16')");assert page.locator('.log').filter(has_text='Live appended message').count()==1
  page.locator('#negativePayload').fill('heartbeat\nhealthcheck');page.wait_for_function("document.querySelector('#counts').textContent.includes('Visible 15 /')")
- page.evaluate('(rows)=>window.mockRows.push(...rows)',[dict(rows[0],id=17,payload='HEARTBEAT live message'),dict(rows[0],id=18,payload='New error live message')]);page.wait_for_function("document.querySelector('#counts').textContent.includes('browser 18')")
+ page.evaluate('rows=>window.mockPublish(rows)',[dict(rows[0],id=17,payload='HEARTBEAT live message'),dict(rows[0],id=18,payload='New error live message')]);page.wait_for_function("document.querySelector('#counts').textContent.includes('browser 18')")
  assert 'Visible 16 /' in page.locator('#counts').inner_text()
  assert page.locator('.log').filter(has_text='HEARTBEAT live message').count()==0
  assert page.locator('.log').filter(has_text='New error live message').count()==1
@@ -47,4 +62,11 @@ with sync_playwright() as p:
  page.locator('#reset').click()
  if len(sys.argv)>1:
   page.locator('.log').filter(has_text='motor communication timeout').click();page.locator('aside').evaluate('(e)=>e.scrollTop=0');page.screenshot(path=sys.argv[1])
- assert not errors,errors;browser.close();print('Browser smoke: positive/negative filters, regex, row colors, safe text, filtered exports, pause/resume and live exclusions passed')
+ page.evaluate('window.mockDrop()')
+ page.evaluate('rows=>window.mockPublish(rows)',[dict(rows[0],id=19,payload='While disconnected')])
+ page.wait_for_function("document.querySelector('#counts').textContent.includes('browser 19')")
+ page.evaluate('rows=>window.mockPublish(rows)',[dict(rows[0],id=20,payload='x'*120000+' CHUNK END')])
+ page.wait_for_function("document.querySelector('#counts').textContent.includes('browser 20')")
+ assert not any('/api/logs' in u for u in page.evaluate('window.mockRequests'))
+ assert not errors,errors;browser.close();print('Browser smoke: mock WebSocket, reconnect catch-up, chunk decoder, filters, colors, exports, pause/resume passed')
+

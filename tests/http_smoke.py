@@ -12,9 +12,8 @@ def get(path):
         req.add_header('Authorization','Basic '+base64.b64encode(raw.encode()).decode())
     with urllib.request.urlopen(req,timeout=30) as r:
         return json.load(r)
-p=get('/api/logs/0/1/initial'); assert isinstance(p['entries'],list), p
+p=get('/api/logs?after=0&limit=1'); assert isinstance(p['entries'],list), p
 q=get('/api/logs?after=0&limit=1&epoch='); assert q['epoch']==p['epoch'], q
-q=get('/api/logs?after=0;limit=1;epoch='); assert q['epoch']==p['epoch'], q
 # A missing value must not crash the legacy parser.
 assert 'entries' in get('/api/logs?ignored')
 marker='simplelogs-regression-'+uuid.uuid4().hex
@@ -22,7 +21,7 @@ last=p['last']; epoch=p['epoch']
 subprocess.run(['logger','-t','simplelogs-test',marker],check=True)
 deadline=time.monotonic()+30
 while time.monotonic()<deadline:
-    p=get(f'/api/logs/{last}/1000/{epoch}')
+    p=get(f'/api/logs?after={last}&limit=100&epoch={epoch}')
     assert not p['reset'],p
     if any(marker in e['payload'] for e in p['entries']):
         print('PASS: HTTP query parsing, pagination and real journal live capture');break

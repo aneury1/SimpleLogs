@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <json-c/json.h>
 #include <mutex>
 #include <optional>
@@ -20,10 +21,14 @@ class Store {
   std::deque<Entry> entries_;
   size_t capacity_, bytes_limit_, bytes_ = 0;
   uint64_t sequence_ = 0, dropped_ = 0;
+  std::atomic<uint64_t> revision_{0};
+  std::function<void()> wake_;
   std::string epoch_, state_ = "starting", detail_;
 
 public:
-  explicit Store(size_t capacity = 0, size_t bytes_limit = 0);
+  explicit Store(size_t capacity = 0, size_t bytes_limit = 0,
+                 std::function<void()> wake = {});
+  uint64_t revision() const noexcept { return revision_.load(); }
   void push(Entry e);
   void status(std::string state, std::string detail = {});
   std::string page(uint64_t after, size_t limit,

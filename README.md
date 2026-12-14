@@ -1,10 +1,10 @@
-# SimpleLogs 1.2.0
+# SimpleLogs 1.3.0
 
 A DLT Viewer-inspired systemd journal viewer for Linux, written in C++20. The HTML, CSS and JavaScript interface is embedded in a raw string in `src/ui.hpp`. No Node.js, CDN, separate web files or external web server is required at runtime.
 
-## What's new in 1.2.0
+## What's new in 1.3.0
 
-An independent negative filter excludes unwanted patterns while keeping positive filters active. The entire project-owned interface, documentation, source comments and diagnostic messages are in English.
+Real-time WebSocket streaming replaces periodic HTTP log polling. Each captured entry wakes the server poll loop through Linux eventfd. Clients subscribe once, receive pushed records and acknowledge frames. Reconnection resumes after the last complete page; epoch changes reload retained history. Independent positive/negative filters, row colors and all previous viewer controls remain available. All project-owned documentation and interface text are in English.
 
 ## Build
 
@@ -24,7 +24,7 @@ Fedora/RHEL (requires a C++20 compiler and CMake 3.20 or newer):
 sudo dnf install gcc-c++ cmake git pkgconf-pkg-config openssl-devel json-c-devel
 ```
 
-The first configuration from a ZIP initializes a local Git repository if `.git` is missing, registers and downloads `https://github.com/aneury1/simple_server.git` as a real submodule in `third_party/simple_server`, using the `master` branch. If a gitlink is already registered, it runs `git submodule update --init --recursive`. Only the HTTP component is built, using the `simple_server::http` target from the published 7.6.0 API. The initial checkout follows `master`; for reproducible builds, retain and commit the generated gitlink. The ZIP does not include the dependency or a pinned commit.
+The first configuration from a ZIP initializes a local Git repository if `.git` is missing, registers and downloads `https://github.com/aneury1/simple_server.git` as a real submodule in `third_party/simple_server`, using the `master` branch. If a gitlink is already registered, it runs `git submodule update --init --recursive`. The HTTP and WebSocket components are built statically using the `simple_server::websocket` target from the published 7.6.0 API. The WebSocket listener serves both HTTP and WebSocket traffic on the same port. `cmake/RealtimeWebsocket.cmake` generates a build-tree copy of the upstream event loop with an eventfd wake descriptor and per-wake dispatch. It does not modify the Git submodule. Configuration fails explicitly if the expected upstream implementation has changed. The initial checkout follows `master`; for reproducible builds, retain and commit the generated gitlink. The ZIP does not include the dependency or a pinned commit.
 
 To use a local library checkout or build offline:
 
@@ -45,7 +45,7 @@ The HTTP server binds to IPv4 `0.0.0.0`. Open `http://localhost:9090` or `http:/
 
 **Default behavior:** `journalctl --follow --lines=all --output=json --all --no-pager`, with no server or browser record or memory limit. All accessible local journal entries are read (including all boots retained by journald), not just the last 2,000 messages. `--history N` limits the initial history; `--history 0` receives only new events. `--capacity N` and `--memory-mb N` optionally limit the server buffer; `0` means unlimited. The browser does not automatically discard entries. Messages are not truncated by SimpleLogs. **Warning:** unlimited retention uses RAM proportional to history size and can exhaust memory on high-volume systems; enable limits if needed. No persistent storage outside the journal is provided.
 
-**HTTP compatibility fix:** the legacy simple_server query parser splits queries on `;` and assumes every parameter has a value, causing failures with `&` and empty parameters. CMake generates a corrected copy of `simple_server_utils.cpp` in the build directory when it detects that parser, without modifying the submodule. Polling also uses a query-free path (`/api/logs/0/1000/initial`). Previous API query parameters remain supported. HTTP errors and journalctl stderr are reported separately in the status bar. The corrected parser accepts `&`, `;` and empty values; it does not URL-decode values (this API uses numbers and an ASCII identifier).
+**Transport:** the browser connects to `/ws/logs` on the same port as the embedded page. It uses `ws://` for HTTP and `wss://` for HTTPS. The old `/api/logs/ID/LIMIT/EPOCH` polling path is no longer used or registered; the diagnostic HTTP API is `GET /api/logs?after=0&limit=10&epoch=`. HTTP uses the WebSocket server's exact-route matching and query parser. The earlier legacy parser build-tree compatibility patch remains for the linked HTTP component.
 
 ### Permissions and security
 
@@ -60,7 +60,7 @@ export SIMPLELOGS_USER=logs
 simplelogs 9090
 ```
 
-Optional HTTP Basic authentication (default username `logs`) protects the page and API. Basic authentication does not encrypt credentials or logs: use HTTPS through a reverse proxy and restrict port 9090 to authorized networks using a firewall. The API does not allow deleting or altering journal entries. Avoid recording secrets or payment information in journald. The upstream server uses a thread per connection; it is not intended for public exposure without a proxy and additional limits. The application does not store the password on disk.
+Optional HTTP Basic authentication (default username `logs`) protects the page and API. Basic authentication does not encrypt credentials or logs: use HTTPS through a reverse proxy and restrict port 9090 to authorized networks using a firewall. The API does not allow deleting or altering journal entries. Avoid recording secrets or payment information in journald. The upstream WebSocket server multiplexes up to 256 connections in its poll loop. It is not intended for public exposure without a reverse proxy and access restrictions. A random process-scoped token from the protected `/api/stream-token` endpoint is required before WebSocket log data is sent. The token is fetched once per connection or reconnection, never placed in the URL, and expires when the server restarts. Basic authentication and the token do not encrypt traffic. The application does not store the password on disk.
 
 ## User interface
 
@@ -89,14 +89,27 @@ systemd-journald
    -> journalctl --follow --output=json --all --no-pager
    -> POSIX pipe + std::jthread
    -> JSON parsing + mutex-protected buffer (optional limits)
-   -> simple_server::http (0.0.0.0:PORT)
-   -> GET /api/logs/ID/1000/EPOCH
-   -> HTML/JS: incremental polling every ~750 ms, virtualized table
+   -> eventfd wakes simple_server::websocket poll loop
+   -> /ws/logs (same 0.0.0.0:PORT as HTTP)
+   -> pushed log pages + per-frame ACK
+   -> HTML/JS: virtualized table, coalesced rendering (~30 ms)
 ```
 
 `SYSLOG_IDENTIFIER` identifies the application, falling back to `_COMM`, `_SYSTEMD_UNIT` or `_SYSTEMD_USER_UNIT`. The displayed context is the systemd unit, not an actual DLT CTID. `__REALTIME_TIMESTAMP` is the journald timestamp and `MESSAGE` is the payload. No temporary log file or shell is used to launch journalctl. The collector restarts on unexpected exit and requests the last known cursor. If it repeatedly fails, it requests history again; duplicates or gaps may occur. The cursor is not persisted across SimpleLogs restarts, and visible history depends on retained and accessible journal entries and optional buffer limits. This is not a persistent archive and does not guarantee zero loss if the journal rotates or event throughput exceeds limits.
 
-The API returns `entries`, `epoch`, `first`, `last`, `next`, `more`, `gap`, `reset`, `retained`, `dropped`, `state`, `detail`. `/api/logs/0/1000/initial` (or `?after=0&limit=1000`) loads from the oldest retained record; pages are limited to 1,000 entries and approximately 1 MiB of record data before JSON serialization. `epoch` detects restarts; `gap` indicates that a consumer has fallen behind the buffer. Capture continues even without clients. Filters are local and do not reduce the data received by an authorized browser.
+### WebSocket protocol
+
+1. `GET /api/stream-token` returns `{"token":"..."}`. This endpoint uses the same optional Basic authentication as the HTML and diagnostic API.
+2. Open `ws://SERVER:PORT/ws/logs` (or `wss://` through a TLS proxy). Send the text message `subscribe TOKEN 0 initial` to replay retained history, or `subscribe TOKEN LAST_ID EPOCH` to resume after a disconnect.
+3. The server pushes a JSON page containing `entries`, `epoch`, `first`, `last`, `next`, `more`, `gap`, `reset`, `retained`, `dropped`, `state`, `detail`. Send the text message `ack` after each frame. Pages have up to 1,000 entries and approximately 1 MiB of record data before serialization. Large pages are split into JSON frames `{"chunk":"BASE64_BYTES","final":false}`; the final frame has `final:true`. Concatenate decoded bytes, then decode UTF-8 and parse JSON. This avoids the upstream 1 MiB WebSocket frame limit without truncating large records. Acknowledge each chunk, and advance the resume cursor only after the complete page is processed.
+4. New entries and collector status changes wake the socket poll loop immediately. During idle periods, a status page is sent approximately every 10 seconds. An unacknowledged client is removed from the subscription after 30 seconds; the browser reconnects on error or timeout and requests the missing retained entries. No periodic HTTP requests are made for logs.
+5. Multiple clients maintain independent cursors and at most one frame awaiting acknowledgment. Slow clients do not block collection. If entries are evicted due to configured limits, a gap is reported; server restarts are identified by epoch. Filters are local to the browser. Closing or pausing the viewer never stops the collector.
+
+This is event-driven streaming, not a hard real-time guarantee: system scheduling, network latency, backlog, and browser processing affect delivery. Rendering is coalesced at roughly 30 ms to avoid a redraw for every record. Unlimited retention still uses memory proportional to history size. Use retention options if required.
+
+`GET /api/logs?after=0&limit=10&epoch=` remains available for diagnostics (maximum 100 entries per HTTP page). Very large JSON pages can exceed the upstream HTTP response limit; WebSocket streaming handles those pages with chunks. `/api/health` reports collector status.
+
+For an HTTPS reverse proxy, forward WebSocket upgrades on `/ws/logs` using HTTP/1.1 and the `Upgrade` and `Connection` headers. The browser automatically chooses `wss://` when the viewer is served via HTTPS.
 
 ## Optional systemd service
 
@@ -121,9 +134,12 @@ ctest --test-dir build-core --output-on-failure
 # Optional: install Playwright; requires Chromium at /usr/bin/chromium.
 python3 -m pip install playwright
 python3 tests/browser_smoke.py
+# Optional real loopback transport test on an unrestricted host:
+python3 -m pip install aiohttp
+python3 tests/browser_websocket_integration.py
 ```
 
-Core tests cover JSON parsing, priorities, binary messages, pagination, memory limits, retention of more than 50,000 entries, payloads larger than 32 KiB, and simulated process restart, cursor recovery and shutdown. Chromium tests use a mock API to cover positive and negative filters, invalid regex, row colors, safe text rendering, filtered exports, pause/resume and incremental messages. The HTTP query parser compatibility fix was also tested in isolation in the previous release. Full linking against the actual upstream library and testing on a running systemd journal remain to be verified on a Linux host with access to GitHub and journald; earlier development attempts were blocked by restricted network access.
+Core tests cover JSON parsing, priorities, binary messages, pagination, memory limits, retention of more than 50,000 entries, large payloads and simulated collector recovery. `live_tests` exercises the C++ subscription hub, eventfd notifications, authorization, immediate dispatch, ACK backpressure, reconnect, epoch reset and lossless 1.3 MB record chunking. `browser_smoke.py` exercises the browser using a simulated WebSocket transport, including reconnection, chunk decoding, filters and exports; it checks that no HTTP log polling takes place. Both core tests and the simulated browser test passed in the development environment. The real loopback Chromium test is included but could not run here because Chromium blocked local network navigation. Full upstream linking and testing on an active systemd journal remain unverified here because GitHub cloning is blocked.
 
 After building the executable, run this manual integration test on the same host as SimpleLogs:
 
@@ -131,8 +147,9 @@ After building the executable, run this manual integration test on the same host
 logger -t simplelogs-demo 'INFO: live message'
 logger -t simplelogs-demo -p user.err 'ERROR: test timeout'
 logger -t simplelogs-demo 'heartbeat: alive'
-curl -i http://127.0.0.1:9090/api/logs/0/5/initial
-python3 tests/http_smoke.py http://127.0.0.1:9090
+curl -i "http://127.0.0.1:9090/api/logs?after=0&limit=5"
+python3 -m pip install websockets
+python3 tests/websocket_smoke.py http://127.0.0.1:9090
 ```
 
 Filter by `simplelogs-demo` in the UI and enter `heartbeat` in the negative filter. Verify that heartbeat messages disappear, and reappear when exclusions are disabled. Close the browser, generate more entries and reopen it to verify that capture is independent of the browser.
